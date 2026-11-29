@@ -2,10 +2,39 @@
 #include <netdb.h>
 #include <cstring>
 #include <unistd.h>
+#include <arpa/inet.h>
 using namespace std;
+
+#define MAXDATASIZE 100
 
 // global var that stores err numbers
 int errno;
+
+string get_ip_str(const struct sockaddr *sa) {
+    if (!sa) return "Empty sa";
+
+    char buf[INET6_ADDRSTRLEN]{};    
+    const void* cp = nullptr;
+    string* s;
+
+    switch(sa->sa_family) {
+        case AF_INET:
+            // reinterpret_cast is a safer typecast method
+            cp = &reinterpret_cast<const sockaddr_in*>(sa)->sin_addr;
+            break;
+        case AF_INET6:
+            cp = &reinterpret_cast<const sockaddr_in6*>(sa)->sin6_addr;
+            break;
+        default:
+            return "Invalid AF";
+    }
+
+    // ntop stands for "network to printable"
+    if (!inet_ntop(sa->sa_family, cp, buf, sizeof(buf)))
+        return "Failed to resolve ntop";
+
+    return string(buf);
+}
 
 int main() {
     int status;
@@ -27,7 +56,7 @@ int main() {
     hints.ai_flags = AI_PASSIVE;        // fetches hostname instead of hardcoding
 
     // sets res to addrinfo of host at port 4050. Can pass NULL since AI_PASSIVE is enabled
-    status = getaddrinfo(NULL, "4050", &hints, &res);
+    status = getaddrinfo(nullptr, "4050", &hints, &res);
 
     if (status != 0) {
         // gai = "Get Address Information"
@@ -70,19 +99,33 @@ int main() {
     }
 
     while (1) {
+        // take user input first
+        string input {};
+        cout << ">>";
+        getline(cin, input);
+        if (sizeof(input) > MAXDATASIZE) {
+            cerr << "input: must be smaller than " << MAXDATASIZE;
+            continue;
+        }
+
         socklen_t addrsize = sizeof connected_addr;
         // typecast from sockaddr_storage to sockaddr
         connected_s = accept(s, (struct sockaddr *)&connected_addr, &addrsize);
+
+        cout << "Accepting connection from " << get_ip_str(reinterpret_cast<sockaddr*>(&connected_addr)) << endl;
 
         if (connected_s == -1) {
             cerr << "accept error: " << strerror(errno) << endl;
             continue;
         }
 
-        if (send(connected_s, "Hello World!", 12, 0) == -1) {
+        if (send(connected_s, input.c_str(), input.size(), 0) == -1) {
             cerr << "send error: " << strerror(errno) << endl;
             continue;
         }
+
+
+        cout << "Connection succeeded" << endl;
 
         close(connected_s);
     }
