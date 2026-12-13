@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <vector>
 #include <poll.h>
+#include <csignal>
 using namespace std;
 
 #define MAXDATASIZE 100
@@ -12,6 +13,13 @@ using namespace std;
 
 // global var that stores err numbers
 int errno;
+
+volatile sig_atomic_t running = 1;
+
+// sigint handler for graceful shutdown
+void handle_sigint(int sig) {
+    running = 0;
+}
 
 string get_ip_str(const sockaddr *sa) {
     if (!sa) return "Empty sa";
@@ -47,6 +55,7 @@ void add_to_pfds(vector<pollfd>& pfds, int fd) {
 }
 
 void remove_from_pfds(vector<pollfd>& pfds, int i) {
+    close(pfds.at(i).fd);
     swap(pfds.at(i), pfds.at(pfds.size() - 1));
     pfds.pop_back();
 }
@@ -118,7 +127,7 @@ int get_listener_socket() {
  * 
  * @return if new connection was successful
  */
-bool handle_new_connection(vector<pollfd>& pfds, int listener) {
+bool handle_new_connection(vector<pollfd>& pfds) {
     sockaddr connected_addr;
     socklen_t addrsize = sizeof connected_addr;
     int fd = accept(pfds.at(0).fd, &connected_addr, &addrsize);
@@ -139,7 +148,7 @@ bool handle_new_connection(vector<pollfd>& pfds, int listener) {
  * 
  * @returns if broadcast succeeded for all fds in pfds
  */
-bool broadcast(vector<pollfd>& pfds) {
+bool broadcast(vector<pollfd> pfds) {
     bool success = true;
 
     for (int i = 1; i < pfds.size(); i++) {
@@ -153,6 +162,33 @@ bool broadcast(vector<pollfd>& pfds) {
     return success;
 }
 
+/**
+ * Handles all connections and routes to appropriate helper functions
+ * 
+ * @return whether all operations were successful
+ */
+bool handle_connections(vector<pollfd>& pfds) {
+    bool success = true;
+
+    // new connection
+    if (pfds.at(0).revents & POLLIN) {
+        success = handle_new_connection(pfds) ? success : false;
+    }
+
+    // check existing connections
+    for (int i = 1; i < pfds.size(); i++) {
+        pollfd pfd = pfds.at(i);
+        if (pfd.revents & POLLHUP) {
+            remove_from_pfds(pfds, i);
+            i--;
+        }
+        else if (pfd.revents & POLLIN) {
+            success = broadcast(pfds) ? success : false;
+        }
+    }
+
+    return success;
+}
 
 int main() {
 
@@ -168,22 +204,29 @@ int main() {
     pfds.at(0).fd = get_listener_socket();
     pfds.at(0).events = POLLIN;
 
-    while (1) {
+    // register sigint
+    struct sigaction sa{};
+    sa.sa_handler = handle_sigint;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+
+    sigaction(SIGINT, &sa, nullptr);
+
+    while (running) {
        int poll_count = poll(pfds.data(), pfds.size(), 5000);
 
        if (poll_count < 0) {
             cerr << "poll error";
             exit(1);
        }
-       else if (poll_count > 0 && pfds.at(0).revents & POLLIN) {
-            handle_new_connection(pfds, pfds.at(0).fd);
-            broadcast(pfds);
-       }
+       else if (poll_count > 0) handle_connections(pfds);
     }
 
-    cout << "Connection succeeded" << endl;
+    cout << "Shutting down gracefully..." << endl;
 
-    close(connected_s);
+    for (int i = 0; i < pfds.size(); i++) {
+        remove_from_pfds(pfds, i);
+    }
 
     return 0;
 }

@@ -83,15 +83,18 @@ int main(int argc, char* argv[]) {
 
     cout << "Connected successfully to " << get_ip_str(cur->ai_addr) << endl;
     
-    char buf[MAXDATASIZE];
+    string buf(MAXDATASIZE, '\0');
 
     while(1) {
-        if ((numbytes = recv(s, buf, MAXDATASIZE - 1, 0)) == -1) {
+        if ((numbytes = recv(s, buf.data(), buf.size(), 0)) == -1) {
             cerr << "recv error: " << strerror(errno) << endl;
             return 1;
         }
 
-        buf[numbytes] = '\0';
+        // temp solution. In practice, use polling (see next commit);
+        if (buf.at(0) != 'H') break;
+
+        cout << ">> " << buf << endl;
     }
 
     return 0;
