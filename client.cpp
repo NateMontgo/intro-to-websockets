@@ -85,14 +85,14 @@ int main(int argc, char* argv[]) {
     
     char buf[MAXDATASIZE];
 
-    if ((numbytes = recv(s, buf, MAXDATASIZE - 1, 0)) == -1) {
-        cerr << "recv error: " << strerror(errno) << endl;
-        return 1;
+    while(1) {
+        if ((numbytes = recv(s, buf, MAXDATASIZE - 1, 0)) == -1) {
+            cerr << "recv error: " << strerror(errno) << endl;
+            return 1;
+        }
+
+        buf[numbytes] = '\0';
     }
-
-    buf[numbytes] = '\0';
-
-    cout << ">> " << buf << endl;
 
     return 0;
 }

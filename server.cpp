@@ -3,14 +3,17 @@
 #include <cstring>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <vector>
+#include <poll.h>
 using namespace std;
 
 #define MAXDATASIZE 100
+#define BROADCASTMSG "Hello, World!"
 
 // global var that stores err numbers
 int errno;
 
-string get_ip_str(const struct sockaddr *sa) {
+string get_ip_str(const sockaddr *sa) {
     if (!sa) return "Empty sa";
 
     char buf[INET6_ADDRSTRLEN]{};    
@@ -36,18 +39,27 @@ string get_ip_str(const struct sockaddr *sa) {
     return string(buf);
 }
 
-int main() {
-    int status;
+void add_to_pfds(vector<pollfd>& pfds, int fd) {
+    pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    pfds.push_back(pfd); 
+}
 
-    // struct addrinfo stores data about addresses to be used in future functions
-    struct addrinfo hints, *res;
+void remove_from_pfds(vector<pollfd>& pfds, int i) {
+    swap(pfds.at(i), pfds.at(pfds.size() - 1));
+    pfds.pop_back();
+}
+
+int get_listener_socket() {
+    
+    int status;
+    
+    // addrinfo stores data about addresses to be used in future functions
+    addrinfo hints, *res;
 
     // socket descriptor
-    int s;
-    int connected_s;
-
-    // storage of incoming connection
-    struct sockaddr_storage connected_addr;
+    int listener;
 
     // hints allows our getaddrinfo search to be more specific
     memset(&hints, 0, sizeof hints);    // clears all adjacent memory space. Ensures fields like ai_protocol are not filled with garbage 
@@ -65,10 +77,10 @@ int main() {
         exit(1);
     }
 
-    struct addrinfo *cur;
+    addrinfo *cur;
     // loops through all addrinfo given from response and creates socket descriptor from first valid entry
     for (cur = res; cur != nullptr; cur = cur->ai_next) {
-        if ((s = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol)) == -1) {
+        if ((listener = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol)) == -1) {
             cerr << "socket error: " << strerror(errno) << endl;
             continue;
         }
@@ -76,7 +88,7 @@ int main() {
         //* note: typically you would configure the socket options here
 
         // bind the socket to a port
-        if (bind(s, cur->ai_addr, cur->ai_addrlen) == -1) {
+        if (bind(listener, cur->ai_addr, cur->ai_addrlen) == -1) {
             cerr << "bind error: " << strerror(errno) << endl;
             continue;
         }
@@ -93,42 +105,85 @@ int main() {
     freeaddrinfo(res);
 
     // creates connection queue
-    if (listen(s, 5) == -1) {
+    if (listen(listener, 5) == -1) {
         cerr << "listen error: " << strerror(errno) << endl;
-        exit(-1);
+        exit(1);
     }
+
+    return listener;
+}
+
+/**
+ * add incoming connection from the listener socket to pfds
+ * 
+ * @return if new connection was successful
+ */
+bool handle_new_connection(vector<pollfd>& pfds, int listener) {
+    sockaddr connected_addr;
+    socklen_t addrsize = sizeof connected_addr;
+    int fd = accept(pfds.at(0).fd, &connected_addr, &addrsize);
+    
+    cout << "Accepting connection from " << get_ip_str(reinterpret_cast<sockaddr*>(&connected_addr)) << endl;
+
+    if (fd == -1) {
+        cerr << "error handling new connection: " << strerror(errno) << endl;
+        return false;
+    }
+
+    add_to_pfds(pfds, fd);
+    return true;
+}
+
+/**
+ * Sends BROADCASTMSG to all non-listener sockets (idx > 0)
+ * 
+ * @returns if broadcast succeeded for all fds in pfds
+ */
+bool broadcast(vector<pollfd>& pfds) {
+    bool success = true;
+
+    for (int i = 1; i < pfds.size(); i++) {
+        if (send(pfds.at(i).fd, BROADCASTMSG, sizeof(BROADCASTMSG), 0) == -1) {
+            cerr << "broadcast error: " << strerror(errno) << endl;
+            success = false;
+            continue;
+        }
+    }
+
+    return success;
+}
+
+
+int main() {
+
+    // socket descriptor
+    int connected_s;
+
+    // storage of incoming connection
+    sockaddr_storage connected_addr;
+
+    // array of polling file descriptors (replaces single socket/connection infrastructure)
+    vector<pollfd> pfds(1);
+
+    pfds.at(0).fd = get_listener_socket();
+    pfds.at(0).events = POLLIN;
 
     while (1) {
-        // take user input first
-        string input {};
-        cout << ">>";
-        getline(cin, input);
-        if (sizeof(input) > MAXDATASIZE) {
-            cerr << "input: must be smaller than " << MAXDATASIZE;
-            continue;
-        }
+       int poll_count = poll(pfds.data(), pfds.size(), 5000);
 
-        socklen_t addrsize = sizeof connected_addr;
-        // typecast from sockaddr_storage to sockaddr
-        connected_s = accept(s, (struct sockaddr *)&connected_addr, &addrsize);
-
-        cout << "Accepting connection from " << get_ip_str(reinterpret_cast<sockaddr*>(&connected_addr)) << endl;
-
-        if (connected_s == -1) {
-            cerr << "accept error: " << strerror(errno) << endl;
-            continue;
-        }
-
-        if (send(connected_s, input.c_str(), input.size(), 0) == -1) {
-            cerr << "send error: " << strerror(errno) << endl;
-            continue;
-        }
-
-
-        cout << "Connection succeeded" << endl;
-
-        close(connected_s);
+       if (poll_count < 0) {
+            cerr << "poll error";
+            exit(1);
+       }
+       else if (poll_count > 0 && pfds.at(0).revents & POLLIN) {
+            handle_new_connection(pfds, pfds.at(0).fd);
+            broadcast(pfds);
+       }
     }
+
+    cout << "Connection succeeded" << endl;
+
+    close(connected_s);
 
     return 0;
 }
