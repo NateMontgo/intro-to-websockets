@@ -3,10 +3,38 @@
 #include <cstring>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <vector>
+#include <sys/poll.h>
+#include <csignal>
 using namespace std;
 
-
 #define MAXDATASIZE 100
+
+volatile sig_atomic_t running = 1;
+
+// sigint handler for graceful shutdown
+void handle_sigint(int sig) {
+    running = 0;
+}
+
+void add_to_pfds(vector<pollfd>& pfds, int fd) {
+    pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLHUP;
+    pfds.push_back(pfd); 
+}
+
+void remove_from_pfds(vector<pollfd>& pfds, int i) {
+    close(pfds.at(i).fd);
+    swap(pfds.at(i), pfds.at(pfds.size() - 1));
+    pfds.pop_back();
+}
+
+void cleanup(vector<pollfd>& pfds) {
+    for (int i = 0; i < pfds.size(); i++) {
+        remove_from_pfds(pfds, i);
+    }
+}
 
 // reads sa and sets s to printable ip address. Returns 0 on success, -1 on fail
 // we return a string to bypass the headache of passing a char string by ref and tracking buf size
@@ -37,15 +65,73 @@ string get_ip_str(const struct sockaddr *sa) {
     return string(buf);
 }
 
+/**
+ * Handles all connections and routes to appropriate helper functions.
+ * There will only ever be two connections, so each are handled individually.
+ * 
+ * @return whether all operations were successful
+ */
+bool handle_connections(vector<pollfd>& pfds) {
+    bool success = true;
+
+    pollfd stdin_pfd = pfds.at(0);
+    pollfd server_pfd = pfds.at(1);
+
+    // input
+    if (stdin_pfd.revents & POLLIN) {
+        string buf;
+        getline(cin, buf);
+
+        if (buf.size() > MAXDATASIZE) {
+            cerr << "Input cannot exceed " << MAXDATASIZE << " bytes" << endl;
+            success = false;
+        } 
+        else if (send(server_pfd.fd, buf.data(), buf.size(), 0) == -1) {
+            cerr << "Message failed to send: " << strerror(errno) << endl;
+            success = false;
+        }
+    }
+
+    // server
+    if (server_pfd.revents & POLLHUP) {
+        remove_from_pfds(pfds, 1);
+        cout << "Server disconnected" << endl;
+        exit(0);
+    }
+    else if (server_pfd.revents & POLLIN) {
+        string buf(MAXDATASIZE, '\0');
+        int bytes = recv(server_pfd.fd, buf.data(), buf.size(), 0);
+        if (bytes == -1) {
+            cerr << "recv error: " << strerror(errno) << endl;
+            success = false;
+        }
+        else if (bytes == 0) {
+            cout << "Server disconnected. Shutting down gracefully..." << endl;
+            cleanup(pfds);
+            exit(0);
+        }
+        else cout << ">> " << buf << endl;
+    }
+
+    return success;
+}
+
+
 int main(int argc, char* argv[]) {
+
+    // register sigint
+    struct sigaction sa{};
+    sa.sa_handler = handle_sigint;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+
+    sigaction(SIGINT, &sa, nullptr);
+
     // struct addrinfo stores data about addresses to be used in future functions
     struct addrinfo hints, *res;
 
-    // stores socket descriptor
-    int s;
-
-    // stores num of bytes received
-    int numbytes;
+    vector<pollfd> pfds(0);
+    add_to_pfds(pfds, STDIN_FILENO); // stdin fd
 
     // hints allows our getaddrinfo search to be more specific
     memset(&hints, 0, sizeof hints);    // clears all adjacent memory space. Ensures fields like ai_protocol are not filled with garbage 
@@ -59,21 +145,24 @@ int main(int argc, char* argv[]) {
 
     addrinfo* cur;
     for (cur = res; cur != nullptr; cur = cur->ai_next) {
-        if ((s = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol)) == 1) {
+        int fd;
+
+        if ((fd = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol)) == 1) {
             cerr << "socket error: " << strerror(errno) << endl;
             continue;
         }
 
         cout << "Attempting connection to " << get_ip_str(cur->ai_addr) << endl;
 
-        if (connect(s, cur->ai_addr, cur->ai_addrlen) == -1) {
+        if (connect(fd, cur->ai_addr, cur->ai_addrlen) == -1) {
             cerr << "connection error: " << strerror(errno) << endl;
-            close(s);
+            close(fd);
             continue;
         }
 
+        add_to_pfds(pfds, fd);
+        
         break;
-
     }
     
     if (cur == nullptr) {
@@ -83,19 +172,19 @@ int main(int argc, char* argv[]) {
 
     cout << "Connected successfully to " << get_ip_str(cur->ai_addr) << endl;
     
-    string buf(MAXDATASIZE, '\0');
 
-    while(1) {
-        if ((numbytes = recv(s, buf.data(), buf.size(), 0)) == -1) {
-            cerr << "recv error: " << strerror(errno) << endl;
-            return 1;
+    while(running) {
+        int poll_count = poll(pfds.data(), pfds.size(), 2500);
+        if (poll_count < 0) {
+            cerr << "poll error";
+            continue;
         }
-
-        // temp solution. In practice, use polling (see next commit);
-        if (buf.at(0) != 'H') break;
-
-        cout << ">> " << buf << endl;
+       else if (poll_count > 0) handle_connections(pfds);
     }
+    
+    cout << "Shutting down gracefully..." << endl;
+
+    cleanup(pfds);
 
     return 0;
 }

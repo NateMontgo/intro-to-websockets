@@ -9,7 +9,6 @@
 using namespace std;
 
 #define MAXDATASIZE 100
-#define BROADCASTMSG "Hello, World!"
 
 // global var that stores err numbers
 int errno;
@@ -50,7 +49,7 @@ string get_ip_str(const sockaddr *sa) {
 void add_to_pfds(vector<pollfd>& pfds, int fd) {
     pollfd pfd;
     pfd.fd = fd;
-    pfd.events = POLLOUT;
+    pfd.events = POLLIN | POLLHUP;
     pfds.push_back(pfd); 
 }
 
@@ -94,7 +93,10 @@ int get_listener_socket() {
             continue;
         }
 
-        //* note: typically you would configure the socket options here
+        // configure socket settings
+        // this particular setting allows socket to reconnect durring the 60 second cooldown
+        int opt = 1;
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
 
         // bind the socket to a port
         if (bind(listener, cur->ai_addr, cur->ai_addrlen) == -1) {
@@ -148,11 +150,17 @@ bool handle_new_connection(vector<pollfd>& pfds) {
  * 
  * @returns if broadcast succeeded for all fds in pfds
  */
-bool broadcast(vector<pollfd> pfds) {
+bool broadcast(vector<pollfd> pfds, string msg, size_t sender) {
+    if (msg.size() > MAXDATASIZE) {
+        cerr << "Input cannot exceed " << MAXDATASIZE << " bytes";
+        return false;
+    }
+    
     bool success = true;
-
     for (int i = 1; i < pfds.size(); i++) {
-        if (send(pfds.at(i).fd, BROADCASTMSG, sizeof(BROADCASTMSG), 0) == -1) {
+        if (i == sender) continue;
+
+        if (send(pfds.at(i).fd, msg.data(), sizeof(msg), 0) == -1) {
             cerr << "broadcast error: " << strerror(errno) << endl;
             success = false;
             continue;
@@ -183,7 +191,20 @@ bool handle_connections(vector<pollfd>& pfds) {
             i--;
         }
         else if (pfd.revents & POLLIN) {
-            success = broadcast(pfds) ? success : false;
+            string buf(MAXDATASIZE, '\0');
+            int recv_status = recv(pfd.fd, buf.data(), buf.size(), 0);
+            if (recv_status == -1) {
+                cerr << "recv error: " << strerror(errno) << endl;
+                success = false;
+                continue;
+            }
+            if (recv_status == 0) {
+                // connection closed
+                remove_from_pfds(pfds, i);
+                i--;
+            }
+
+            broadcast(pfds, buf, i);
         }
     }
 
@@ -191,7 +212,6 @@ bool handle_connections(vector<pollfd>& pfds) {
 }
 
 int main() {
-
     // socket descriptor
     int connected_s;
 
@@ -216,8 +236,8 @@ int main() {
        int poll_count = poll(pfds.data(), pfds.size(), 5000);
 
        if (poll_count < 0) {
-            cerr << "poll error";
-            exit(1);
+            cerr << "poll error" << endl;
+            continue;
        }
        else if (poll_count > 0) handle_connections(pfds);
     }
