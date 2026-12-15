@@ -6,12 +6,11 @@
 #include <vector>
 #include <poll.h>
 #include <csignal>
+#include <cerrno> //* errno belongs to the c library. Don't create your own.
+#include <algorithm>
 using namespace std;
 
 #define MAXDATASIZE 100
-
-// global var that stores err numbers
-int errno;
 
 volatile sig_atomic_t running = 1;
 
@@ -47,7 +46,7 @@ string get_ip_str(const sockaddr *sa) {
 }
 
 void add_to_pfds(vector<pollfd>& pfds, int fd) {
-    pollfd pfd;
+    pollfd pfd{}; //* initialize every struct {} to prevent use of leftover memory
     pfd.fd = fd;
     pfd.events = POLLIN | POLLHUP;
     pfds.push_back(pfd); 
@@ -76,7 +75,7 @@ int get_listener_socket() {
     hints.ai_flags = AI_PASSIVE;        // fetches hostname instead of hardcoding
 
     // sets res to addrinfo of host at port 4050. Can pass NULL since AI_PASSIVE is enabled
-    status = getaddrinfo(nullptr, "4050", &hints, &res);
+    status = getaddrinfo("127.0.0.1", "4050", &hints, &res);
 
     if (status != 0) {
         // gai = "Get Address Information"
@@ -101,6 +100,7 @@ int get_listener_socket() {
         // bind the socket to a port
         if (bind(listener, cur->ai_addr, cur->ai_addrlen) == -1) {
             cerr << "bind error: " << strerror(errno) << endl;
+            close(listener);
             continue;
         }
 
@@ -130,16 +130,16 @@ int get_listener_socket() {
  * @return if new connection was successful
  */
 bool handle_new_connection(vector<pollfd>& pfds) {
-    sockaddr connected_addr;
+    sockaddr_storage connected_addr;
     socklen_t addrsize = sizeof connected_addr;
-    int fd = accept(pfds.at(0).fd, &connected_addr, &addrsize);
+    int fd = accept(pfds.at(0).fd, reinterpret_cast<sockaddr*>(&connected_addr), &addrsize);
     
-    cout << "Accepting connection from " << get_ip_str(reinterpret_cast<sockaddr*>(&connected_addr)) << endl;
-
     if (fd == -1) {
         cerr << "error handling new connection: " << strerror(errno) << endl;
         return false;
     }
+
+    cout << "Accepting connection from " << get_ip_str(reinterpret_cast<sockaddr*>(&connected_addr)) << endl;
 
     add_to_pfds(pfds, fd);
     return true;
@@ -150,7 +150,7 @@ bool handle_new_connection(vector<pollfd>& pfds) {
  * 
  * @returns if broadcast succeeded for all fds in pfds
  */
-bool broadcast(vector<pollfd> pfds, string msg, size_t sender) {
+bool broadcast(const vector<pollfd>& pfds, string msg, size_t sender) {
     if (msg.size() > MAXDATASIZE) {
         cerr << "Input cannot exceed " << MAXDATASIZE << " bytes";
         return false;
@@ -160,7 +160,7 @@ bool broadcast(vector<pollfd> pfds, string msg, size_t sender) {
     for (int i = 1; i < pfds.size(); i++) {
         if (i == sender) continue;
 
-        if (send(pfds.at(i).fd, msg.data(), sizeof(msg), 0) == -1) {
+        if (send(pfds.at(i).fd, msg.data(), msg.size(), 0) == -1) {
             cerr << "broadcast error: " << strerror(errno) << endl;
             success = false;
             continue;
@@ -192,17 +192,29 @@ bool handle_connections(vector<pollfd>& pfds) {
         }
         else if (pfd.revents & POLLIN) {
             string buf(MAXDATASIZE, '\0');
-            int recv_status = recv(pfd.fd, buf.data(), buf.size(), 0);
-            if (recv_status == -1) {
+            int bytes = recv(pfd.fd, buf.data(), buf.size(), 0);
+            if (bytes == -1) {
                 cerr << "recv error: " << strerror(errno) << endl;
                 success = false;
                 continue;
             }
-            if (recv_status == 0) {
+            if (bytes == 0) {
                 // connection closed
                 remove_from_pfds(pfds, i);
                 i--;
+                continue;
             }
+            if (buf.size() > MAXDATASIZE) {
+                cerr << "Input cannot exceed " << MAXDATASIZE << " bytes" << endl;
+                success = false;   
+                continue;
+            }
+
+            buf.resize(bytes);
+            //* Sanitize input (look for esc characters)
+            replace_if(buf.begin(), buf.end(), [](unsigned char c) {
+                return !isprint(c);
+            }, '?'); // [](){} defines a lambda function
 
             broadcast(pfds, buf, i);
         }
@@ -212,11 +224,6 @@ bool handle_connections(vector<pollfd>& pfds) {
 }
 
 int main() {
-    // socket descriptor
-    int connected_s;
-
-    // storage of incoming connection
-    sockaddr_storage connected_addr;
 
     // array of polling file descriptors (replaces single socket/connection infrastructure)
     vector<pollfd> pfds(1);
@@ -232,6 +239,9 @@ int main() {
 
     sigaction(SIGINT, &sa, nullptr);
 
+    //* override SIGPIPE (harmful behavior inhereted from Unix file descriptors)
+    signal(SIGPIPE, SIG_IGN);
+
     while (running) {
        int poll_count = poll(pfds.data(), pfds.size(), 5000);
 
@@ -244,9 +254,8 @@ int main() {
 
     cout << "Shutting down gracefully..." << endl;
 
-    for (int i = 0; i < pfds.size(); i++) {
-        remove_from_pfds(pfds, i);
-    }
+    for (pollfd pfd : pfds) close(pfd.fd);
+    pfds.clear();
 
     return 0;
 }

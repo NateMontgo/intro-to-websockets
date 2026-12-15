@@ -6,6 +6,8 @@
 #include <vector>
 #include <sys/poll.h>
 #include <csignal>
+#include <cerrno> //* errno belongs to the c library. Don't create your own.
+#include <algorithm>
 using namespace std;
 
 #define MAXDATASIZE 100
@@ -31,9 +33,8 @@ void remove_from_pfds(vector<pollfd>& pfds, int i) {
 }
 
 void cleanup(vector<pollfd>& pfds) {
-    for (int i = 0; i < pfds.size(); i++) {
-        remove_from_pfds(pfds, i);
-    }
+    for (pollfd pfd : pfds) close(pfd.fd);
+    pfds.clear();
 }
 
 // reads sa and sets s to printable ip address. Returns 0 on success, -1 on fail
@@ -80,7 +81,11 @@ bool handle_connections(vector<pollfd>& pfds) {
     // input
     if (stdin_pfd.revents & POLLIN) {
         string buf;
-        getline(cin, buf);
+        if (!getline(cin, buf)) {
+            cout << "Input closed; shutting down gracefully..." << endl;
+            cleanup(pfds);
+            exit(1);
+        }
 
         if (buf.size() > MAXDATASIZE) {
             cerr << "Input cannot exceed " << MAXDATASIZE << " bytes" << endl;
@@ -110,7 +115,16 @@ bool handle_connections(vector<pollfd>& pfds) {
             cleanup(pfds);
             exit(0);
         }
-        else cout << ">> " << buf << endl;
+        else {
+            buf.resize(bytes);
+
+            //* Sanitize input (look for esc characters)
+            replace_if(buf.begin(), buf.end(), [](unsigned char c) {
+                return !isprint(c);
+            }, '?'); // [](){} defines a lambda function
+
+            cout << ">> " << buf << endl;
+        }
     }
 
     return success;
@@ -147,7 +161,7 @@ int main(int argc, char* argv[]) {
     for (cur = res; cur != nullptr; cur = cur->ai_next) {
         int fd;
 
-        if ((fd = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol)) == 1) {
+        if ((fd = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol)) == -1) {
             cerr << "socket error: " << strerror(errno) << endl;
             continue;
         }
@@ -164,6 +178,8 @@ int main(int argc, char* argv[]) {
         
         break;
     }
+
+    freeaddrinfo(res);
     
     if (cur == nullptr) {
         cerr << "client: failed to connect" << endl;
