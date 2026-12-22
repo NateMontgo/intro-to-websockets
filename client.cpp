@@ -10,7 +10,7 @@
 #include <algorithm>
 using namespace std;
 
-#define MAXDATASIZE 100
+const size_t MAXDATASIZE = 128;
 
 volatile sig_atomic_t running = 1;
 
@@ -67,12 +67,32 @@ string get_ip_str(const struct sockaddr *sa) {
 }
 
 /**
+ * Pop and print all complete messages from the outbuf if any exists
+ * 
+ * @param outbuf the output buffer to print from
+ * @returns true if a message was printed.
+ */
+bool request_print(string& outbuf) {
+    size_t i = outbuf.find('\n');
+    if (i == string::npos) return false;
+
+    for (i; i != string::npos; i = outbuf.find('\n')) {
+        cout << ">> " << outbuf.substr(0, i) << endl;
+        outbuf.erase(0, i + 1);
+    }
+    return true;
+}
+
+/**
  * Handles all connections and routes to appropriate helper functions.
  * There will only ever be two connections, so each are handled individually.
  * 
+ * @param pfds array of pollfds
+ * @param outbuf output parameter of output buffer to be appended
+ * 
  * @return whether all operations were successful
  */
-bool handle_connections(vector<pollfd>& pfds) {
+bool handle_connections(vector<pollfd>& pfds, string& outbuf) {
     bool success = true;
 
     pollfd stdin_pfd = pfds.at(0);
@@ -86,6 +106,8 @@ bool handle_connections(vector<pollfd>& pfds) {
             cleanup(pfds);
             exit(1);
         }
+
+        buf += "\n";
 
         if (buf.size() > MAXDATASIZE) {
             cerr << "Input cannot exceed " << MAXDATASIZE << " bytes" << endl;
@@ -120,10 +142,11 @@ bool handle_connections(vector<pollfd>& pfds) {
 
             //* Sanitize input (look for esc characters)
             replace_if(buf.begin(), buf.end(), [](unsigned char c) {
-                return !isprint(c);
+                return !(isprint(c) || c == '\n');
             }, '?'); // [](){} defines a lambda function
 
-            cout << ">> " << buf << endl;
+            outbuf += buf;
+            request_print(outbuf);
         }
     }
 
@@ -132,7 +155,6 @@ bool handle_connections(vector<pollfd>& pfds) {
 
 
 int main(int argc, char* argv[]) {
-
     // register sigint
     struct sigaction sa{};
     sa.sa_handler = handle_sigint;
@@ -145,6 +167,8 @@ int main(int argc, char* argv[]) {
     struct addrinfo hints, *res;
 
     vector<pollfd> pfds(0);
+    string outbuf = "";
+
     add_to_pfds(pfds, STDIN_FILENO); // stdin fd
 
     // hints allows our getaddrinfo search to be more specific
@@ -195,7 +219,7 @@ int main(int argc, char* argv[]) {
             cerr << "poll error";
             continue;
         }
-       else if (poll_count > 0) handle_connections(pfds);
+       else if (poll_count > 0) handle_connections(pfds, outbuf);
     }
     
     cout << "Shutting down gracefully..." << endl;

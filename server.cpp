@@ -8,9 +8,9 @@
 #include <csignal>
 #include <cerrno> //* errno belongs to the c library. Don't create your own.
 #include <algorithm>
+#include <unordered_map>
+#include "connection.hpp"
 using namespace std;
-
-#define MAXDATASIZE 100
 
 volatile sig_atomic_t running = 1;
 
@@ -45,19 +45,17 @@ string get_ip_str(const sockaddr *sa) {
     return string(buf);
 }
 
-void add_to_pfds(vector<pollfd>& pfds, int fd) {
-    pollfd pfd{}; //* initialize every struct {} to prevent use of leftover memory
-    pfd.fd = fd;
-    pfd.events = POLLIN | POLLHUP;
-    pfds.push_back(pfd); 
+void add_connection(unordered_map<int, Connection>& connections, int fd, sockaddr_storage addr) {
+    Connection c(fd, addr);
+    connections.insert({fd, c});
 }
 
-void remove_from_pfds(vector<pollfd>& pfds, int i) {
-    close(pfds.at(i).fd);
-    swap(pfds.at(i), pfds.at(pfds.size() - 1));
-    pfds.pop_back();
+void remove_connection(unordered_map<int, Connection>& connections, int fd) {
+    connections.erase(fd);
+    close(fd);
 }
 
+/** @returns file descriptor for the listening socket */
 int get_listener_socket() {
     
     int status;
@@ -129,10 +127,10 @@ int get_listener_socket() {
  * 
  * @return if new connection was successful
  */
-bool handle_new_connection(vector<pollfd>& pfds) {
+bool handle_new_connection(unordered_map<int, Connection>& connections, pollfd listener) {
     sockaddr_storage connected_addr;
     socklen_t addrsize = sizeof connected_addr;
-    int fd = accept(pfds.at(0).fd, reinterpret_cast<sockaddr*>(&connected_addr), &addrsize);
+    int fd = accept(listener.fd, reinterpret_cast<sockaddr*>(&connected_addr), &addrsize);
     
     if (fd == -1) {
         cerr << "error handling new connection: " << strerror(errno) << endl;
@@ -141,7 +139,7 @@ bool handle_new_connection(vector<pollfd>& pfds) {
 
     cout << "Accepting connection from " << get_ip_str(reinterpret_cast<sockaddr*>(&connected_addr)) << endl;
 
-    add_to_pfds(pfds, fd);
+    add_connection(connections, fd, connected_addr);
     return true;
 }
 
@@ -150,20 +148,20 @@ bool handle_new_connection(vector<pollfd>& pfds) {
  * 
  * @returns if broadcast succeeded for all fds in pfds
  */
-bool broadcast(const vector<pollfd>& pfds, string msg, size_t sender) {
-    if (msg.size() > MAXDATASIZE) {
-        cerr << "Input cannot exceed " << MAXDATASIZE << " bytes";
-        return false;
-    }
-    
+bool broadcast(unordered_map<int, Connection>& connections, int fd) {
     bool success = true;
-    for (int i = 1; i < pfds.size(); i++) {
-        if (i == sender) continue;
+    Connection& sender = connections.at(fd);
 
-        if (send(pfds.at(i).fd, msg.data(), msg.size(), 0) == -1) {
-            cerr << "broadcast error: " << strerror(errno) << endl;
-            success = false;
-            continue;
+    string msg;
+    while (sender.next_message(msg)) {
+        msg += "\n";
+        for (auto& [fd, connection] : connections) {
+            if (fd == sender.fd()) continue;
+            if (!connection.enqueue_out(msg)) {
+                cerr << "Output buffer is full. Disconnecting " << connection.ip_str() << "..." << endl;
+                remove_connection(connections, fd);
+                success = false;
+            }
         }
     }
 
@@ -175,23 +173,23 @@ bool broadcast(const vector<pollfd>& pfds, string msg, size_t sender) {
  * 
  * @return whether all operations were successful
  */
-bool handle_connections(vector<pollfd>& pfds) {
+bool handle_connections(unordered_map<int, Connection>& connections, vector<pollfd> pfds) {
     bool success = true;
 
     // new connection
     if (pfds.at(0).revents & POLLIN) {
-        success = handle_new_connection(pfds) ? success : false;
+        success = handle_new_connection(connections, pfds.at(0)) ? success : false;
+        cout << "Connection success: " << success << endl;
     }
 
     // check existing connections
     for (int i = 1; i < pfds.size(); i++) {
         pollfd pfd = pfds.at(i);
-        if (pfd.revents & POLLHUP) {
-            remove_from_pfds(pfds, i);
-            i--;
-        }
+        Connection& connection = connections.at(pfd.fd);
+        if (pfd.revents & POLLHUP)
+            remove_connection(connections, pfd.fd);
         else if (pfd.revents & POLLIN) {
-            string buf(MAXDATASIZE, '\0');
+            string buf(Connection::MAX_DATA_SIZE, '\0');
             int bytes = recv(pfd.fd, buf.data(), buf.size(), 0);
             if (bytes == -1) {
                 cerr << "recv error: " << strerror(errno) << endl;
@@ -200,12 +198,11 @@ bool handle_connections(vector<pollfd>& pfds) {
             }
             if (bytes == 0) {
                 // connection closed
-                remove_from_pfds(pfds, i);
-                i--;
+                remove_connection(connections, pfd.fd);
                 continue;
             }
-            if (buf.size() > MAXDATASIZE) {
-                cerr << "Input cannot exceed " << MAXDATASIZE << " bytes" << endl;
+            if (buf.size() > Connection::MAX_DATA_SIZE) {
+                cerr << "Input cannot exceed " << Connection::MAX_DATA_SIZE << " bytes" << endl;
                 success = false;   
                 continue;
             }
@@ -213,10 +210,24 @@ bool handle_connections(vector<pollfd>& pfds) {
             buf.resize(bytes);
             //* Sanitize input (look for esc characters)
             replace_if(buf.begin(), buf.end(), [](unsigned char c) {
-                return !isprint(c);
+                return !(isprint(c) || c == '\n');
             }, '?'); // [](){} defines a lambda function
 
-            broadcast(pfds, buf, i);
+            if (!connection.append_in(buf)) {
+                cerr << "Input buffer full. Disconnecting " << connection.ip_str() << "..." << endl;
+                remove_connection(connections, pfd.fd);
+                success = false;
+                continue;
+            }
+
+            broadcast(connections, pfd.fd);
+        }
+        else if (pfd.revents & POLLOUT) {
+            int bytes = send(connection.fd(), connection.pending().data(), connection.pending().size(), 0);
+            if (bytes == -1)
+                cerr << "Send err: " << strerror(errno) << endl;
+            else
+                connection.dequeue_out(bytes);
         }
     }
 
@@ -224,12 +235,10 @@ bool handle_connections(vector<pollfd>& pfds) {
 }
 
 int main() {
+    // hashmap of connection data keyed by fd
+    unordered_map<int, Connection> connections{};
 
-    // array of polling file descriptors (replaces single socket/connection infrastructure)
-    vector<pollfd> pfds(1);
-
-    pfds.at(0).fd = get_listener_socket();
-    pfds.at(0).events = POLLIN;
+    int listener = get_listener_socket();
 
     // register sigint
     struct sigaction sa{};
@@ -243,19 +252,30 @@ int main() {
     signal(SIGPIPE, SIG_IGN);
 
     while (running) {
+        // reconstruct from list of connections on every iteration
+        vector<pollfd> pfds{
+            {listener, POLLIN, 0}
+        };
+        for (const auto& [fd, connection] : connections) {
+            short events = POLLIN;
+            if (connection.can_send()) events = events | POLLOUT;
+            pollfd pfd{fd, events, 0};
+            pfds.push_back(pfd);
+        }
+
        int poll_count = poll(pfds.data(), pfds.size(), 5000);
 
        if (poll_count < 0) {
             cerr << "poll error" << endl;
             continue;
        }
-       else if (poll_count > 0) handle_connections(pfds);
+       else if (poll_count > 0) handle_connections(connections, pfds);
     }
 
     cout << "Shutting down gracefully..." << endl;
 
-    for (pollfd pfd : pfds) close(pfd.fd);
-    pfds.clear();
+    for (const auto& [fd, connection] : connections)
+        close(fd);
 
     return 0;
 }
