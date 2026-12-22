@@ -11,7 +11,8 @@ string Connection::ip_str() const {
 
     if (!sa) return "Empty sa";
 
-    char buf[INET_ADDRSTRLEN];    
+    //* use INET6 len to fit all types of addresses
+    char buf[INET6_ADDRSTRLEN];    
     const void* cp = nullptr;
 
     switch(sa->sa_family) {
@@ -66,7 +67,7 @@ bool Connection::enqueue_out(const string_view str) {
 }
 
 bool Connection::dequeue_out(size_t bytes) {
-    if (bytes < 0 || bytes > bufout_.size()) return false;
+    if (bytes > bufout_.size()) return false;
 
     bufout_.erase(0, bytes);
     return true;

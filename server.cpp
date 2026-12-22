@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include "connection.hpp"
+#include <unordered_set>
 using namespace std;
 
 volatile sig_atomic_t running = 1;
@@ -17,32 +18,6 @@ volatile sig_atomic_t running = 1;
 // sigint handler for graceful shutdown
 void handle_sigint(int sig) {
     running = 0;
-}
-
-string get_ip_str(const sockaddr *sa) {
-    if (!sa) return "Empty sa";
-
-    char buf[INET6_ADDRSTRLEN]{};    
-    const void* cp = nullptr;
-    string* s;
-
-    switch(sa->sa_family) {
-        case AF_INET:
-            // reinterpret_cast is a safer typecast method
-            cp = &reinterpret_cast<const sockaddr_in*>(sa)->sin_addr;
-            break;
-        case AF_INET6:
-            cp = &reinterpret_cast<const sockaddr_in6*>(sa)->sin6_addr;
-            break;
-        default:
-            return "Invalid AF";
-    }
-
-    // ntop stands for "network to printable"
-    if (!inet_ntop(sa->sa_family, cp, buf, sizeof(buf)))
-        return "Failed to resolve ntop";
-
-    return string(buf);
 }
 
 void add_connection(unordered_map<int, Connection>& connections, int fd, sockaddr_storage addr) {
@@ -130,16 +105,16 @@ int get_listener_socket() {
 bool handle_new_connection(unordered_map<int, Connection>& connections, pollfd listener) {
     sockaddr_storage connected_addr;
     socklen_t addrsize = sizeof connected_addr;
-    int fd = accept(listener.fd, reinterpret_cast<sockaddr*>(&connected_addr), &addrsize);
+    //* Using accept4 allows us to pass the nonblocking flag
+    int fd = accept4(listener.fd, reinterpret_cast<sockaddr*>(&connected_addr), &addrsize, SOCK_NONBLOCK);
     
     if (fd == -1) {
         cerr << "error handling new connection: " << strerror(errno) << endl;
         return false;
     }
 
-    cout << "Accepting connection from " << get_ip_str(reinterpret_cast<sockaddr*>(&connected_addr)) << endl;
-
     add_connection(connections, fd, connected_addr);
+    cout << "Accepting connection from " << connections.at(fd).ip_str() << endl;
     return true;
 }
 
@@ -148,7 +123,7 @@ bool handle_new_connection(unordered_map<int, Connection>& connections, pollfd l
  * 
  * @returns if broadcast succeeded for all fds in pfds
  */
-bool broadcast(unordered_map<int, Connection>& connections, int fd) {
+bool broadcast(unordered_map<int, Connection>& connections, int fd, unordered_set<int>& to_remove) {
     bool success = true;
     Connection& sender = connections.at(fd);
 
@@ -159,7 +134,7 @@ bool broadcast(unordered_map<int, Connection>& connections, int fd) {
             if (fd == sender.fd()) continue;
             if (!connection.enqueue_out(msg)) {
                 cerr << "Output buffer is full. Disconnecting " << connection.ip_str() << "..." << endl;
-                remove_connection(connections, fd);
+                to_remove.insert(fd);
                 success = false;
             }
         }
@@ -175,6 +150,7 @@ bool broadcast(unordered_map<int, Connection>& connections, int fd) {
  */
 bool handle_connections(unordered_map<int, Connection>& connections, vector<pollfd> pfds) {
     bool success = true;
+    unordered_set<int> to_remove;
 
     // new connection
     if (pfds.at(0).revents & POLLIN) {
@@ -187,7 +163,7 @@ bool handle_connections(unordered_map<int, Connection>& connections, vector<poll
         pollfd pfd = pfds.at(i);
         Connection& connection = connections.at(pfd.fd);
         if (pfd.revents & POLLHUP)
-            remove_connection(connections, pfd.fd);
+            to_remove.insert(pfd.fd);
         else if (pfd.revents & POLLIN) {
             string buf(Connection::MAX_DATA_SIZE, '\0');
             int bytes = recv(pfd.fd, buf.data(), buf.size(), 0);
@@ -198,7 +174,7 @@ bool handle_connections(unordered_map<int, Connection>& connections, vector<poll
             }
             if (bytes == 0) {
                 // connection closed
-                remove_connection(connections, pfd.fd);
+                to_remove.insert(pfd.fd);
                 continue;
             }
             if (buf.size() > Connection::MAX_DATA_SIZE) {
@@ -215,12 +191,12 @@ bool handle_connections(unordered_map<int, Connection>& connections, vector<poll
 
             if (!connection.append_in(buf)) {
                 cerr << "Input buffer full. Disconnecting " << connection.ip_str() << "..." << endl;
-                remove_connection(connections, pfd.fd);
+                to_remove.insert(pfd.fd);
                 success = false;
                 continue;
             }
 
-            broadcast(connections, pfd.fd);
+            broadcast(connections, pfd.fd, to_remove);
         }
         else if (pfd.revents & POLLOUT) {
             int bytes = send(connection.fd(), connection.pending().data(), connection.pending().size(), 0);
@@ -230,6 +206,9 @@ bool handle_connections(unordered_map<int, Connection>& connections, vector<poll
                 connection.dequeue_out(bytes);
         }
     }
+
+    //* remove connections after iteration
+    for (int fd : to_remove) remove_connection(connections, fd);
 
     return success;
 }

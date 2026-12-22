@@ -45,7 +45,6 @@ string get_ip_str(const struct sockaddr *sa) {
 
     char buf[INET6_ADDRSTRLEN]{};    
     const void* cp = nullptr;
-    string* s;
 
     switch(sa->sa_family) {
         case AF_INET:
@@ -202,8 +201,6 @@ int main(int argc, char* argv[]) {
         
         break;
     }
-
-    freeaddrinfo(res);
     
     if (cur == nullptr) {
         cerr << "client: failed to connect" << endl;
@@ -211,7 +208,8 @@ int main(int argc, char* argv[]) {
     }
 
     cout << "Connected successfully to " << get_ip_str(cur->ai_addr) << endl;
-    
+
+    freeaddrinfo(res);
 
     while(running) {
         int poll_count = poll(pfds.data(), pfds.size(), 2500);
